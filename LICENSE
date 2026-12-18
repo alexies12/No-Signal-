@@ -1,0 +1,32 @@
+PolyForm Noncommercial License 1.0.0
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+Official License URL: https://polyformproject.org/licenses/noncommercial/1.0.0/
+
+Required Notice: Copyright 2026 alexyemi12 (https://github.com/alexyemi12)
+
+This software and accompanying documentation ("No Signal") are licensed under
+the PolyForm Noncommercial License 1.0.0. You may not use, copy, modify, or
+distribute this software except in compliance with that license.
+
+The full, legally binding text of the PolyForm Noncommercial License 1.0.0 is
+published at:
+  https://polyformproject.org/licenses/noncommercial/1.0.0/
+
+SPDX Registry entry:
+  https://spdx.org/licenses/PolyForm-Noncommercial-1.0.0.html
+
+Key terms (non-binding plain-English summary — the official license governs):
+- Permitted: personal, family, hobby, educational, research, and charitable or
+  other noncommercial use, copying, modification, and redistribution.
+- Not permitted without separate permission: commercial use, resale, or use in
+  a commercial product or service.
+- Attribution: redistributions must retain the Required Notice line above and
+  a copy of (or link to) the official PolyForm Noncommercial License 1.0.0.
+- Warranty & liability: provided as-is, without warranty or liability, to the
+  fullest extent permitted by law.
+
+Note for maintainer (alexyemi12):
+If you would like GitHub's sidebar to auto-detect the license badge directly
+from this file, replace this file's contents with the exact verbatim Markdown
+or plain-text copy from https://polyformproject.org/licenses/noncommercial/1.0.0/
+(keeping the Required Notice line in the NOTICE file).

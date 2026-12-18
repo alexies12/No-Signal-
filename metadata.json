@@ -1,0 +1,6 @@
+{
+  "name": "No Signal",
+  "description": "An offline family safety and emergency communication application that helps people stay protected and connected when conventional networks fail.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

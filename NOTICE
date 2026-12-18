@@ -1,0 +1,23 @@
+No Signal — Life beyond connectivity
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+Required Notice: Copyright 2026 alexyemi12 (https://github.com/alexyemi12)
+
+This project is licensed under the PolyForm Noncommercial License 1.0.0:
+https://polyformproject.org/licenses/noncommercial/1.0.0/
+
+Anyone redistributing all or part of this software must retain the
+"Required Notice:" line above together with the license terms or link.
+
+---
+
+Third-Party Libraries
+
+No Signal compiles against open-source Android libraries managed via Gradle
+(see gradle/libs.versions.toml and app/build.gradle.kts), including:
+- AndroidX / Jetpack Compose / Material 3 / Room / DataStore / CameraX (Apache-2.0)
+- Kotlin standard library & coroutines (Apache-2.0)
+- ZXing Core (Apache-2.0)
+
+Those libraries remain the property of their respective authors under their
+own licenses.
