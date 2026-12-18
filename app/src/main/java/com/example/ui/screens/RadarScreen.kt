@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonAdd
@@ -111,7 +112,7 @@ fun RadarScreen(
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Wi-Fi Direct (offline)",
+                                text = "Direct phone link · Zero internet",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -245,7 +246,7 @@ fun RadarScreen(
 
             item(key = "multi_phone_tip") {
                 Text(
-                    text = "For 3 or more people: tap Host group on one phone, then tap Scan nearby → Connect on every other phone to join the same encrypted offline group.",
+                    text = "For 3 or more people: tap Host group on one phone, then tap Scan nearby → Join on every other phone to enter the same encrypted group — no internet needed.",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -283,19 +284,25 @@ fun RadarScreen(
                                             text = if (connectionState.isGroupOwner) {
                                                 "Hosting local group"
                                             } else {
-                                                "Joined local group"
+                                                val hostLabel = connectionState.peerDeviceName
+                                                if (!hostLabel.isNullOrBlank()) "Joined $hostLabel" else "Joined local group"
                                             },
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 15.sp,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                         val count = connectedPeers.size
+                                        val wifiCount = connectionState.connectedDevices.size
                                         Text(
                                             text = when {
-                                                count == 0 && connectionState.isGroupOwner ->
+                                                count == 0 && connectionState.isGroupOwner && wifiCount == 0 ->
                                                     "Waiting for family phones to open No Signal and join…"
+                                                count == 0 && connectionState.isGroupOwner ->
+                                                    "$wifiCount ${if (wifiCount == 1) "phone" else "phones"} joined Wi-Fi • waiting for No Signal…"
                                                 count == 0 ->
-                                                    "Link active — completing encrypted handshake…"
+                                                    "Connected via Wi-Fi • completing encrypted handshake…"
                                                 count == 1 ->
                                                     "1 person ready • End-to-end encrypted"
                                                 else ->
@@ -318,7 +325,7 @@ fun RadarScreen(
                                 }
                             }
 
-                            if (connectedPeers.isNotEmpty()) {
+                            if (connectedPeers.isNotEmpty() || connectionState.connectedDevices.isNotEmpty()) {
                                 HorizontalDivider(
                                     color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.15f)
                                 )
@@ -327,6 +334,14 @@ fun RadarScreen(
                                         peer = peer,
                                         onVerify = { peerForSafetyDialog = peer },
                                         onInvite = { onInvitePeer(peer) }
+                                    )
+                                }
+                                val unhandshakedCount = (connectionState.connectedDevices.size - connectedPeers.count { it.isDirectLink }).coerceAtLeast(0)
+                                if (connectionState.isGroupOwner && unhandshakedCount > 0) {
+                                    Text(
+                                        text = "$unhandshakedCount ${if (unhandshakedCount == 1) "phone" else "phones"} connected on Wi-Fi — make sure No Signal is active on that phone.",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
                                     )
                                 }
                             }
@@ -371,7 +386,7 @@ fun RadarScreen(
                             )
                             Text(
                                 text = if (isWifiP2pEnabled) {
-                                    "Turn on Wi-Fi on all phones (no router or internet needed), keep No Signal open, and tap Scan nearby."
+                                    "Turn on Wi-Fi on all phones (no router or internet needed), keep No Signal active, and tap Scan nearby."
                                 } else {
                                     "Turn on your phone's Wi-Fi switch. No internet or router is required for Wi-Fi Direct."
                                 },
@@ -384,11 +399,19 @@ fun RadarScreen(
                     }
                 }
             } else {
-                items(peers, key = { it.deviceAddress }) { device ->
+                val ownerCount = peers.count { it.isGroupOwner }
+                val sortedPeers = peers.sortedWith(
+                    compareByDescending<WifiP2pDevice> { connectionState.isDeviceConnected(it, ownerCount == 1) }
+                        .thenByDescending { it.isGroupOwner }
+                        .thenBy { it.deviceName.lowercase() }
+                )
+                items(sortedPeers, key = { it.deviceAddress }) { device ->
+                    val isConnected = connectionState.isDeviceConnected(device, ownerCount == 1)
                     RealPeerCard(
                         device = device,
-                        onConnect = { onConnectPeer(device) },
-                        onDisconnect = onDisconnect
+                        isConnected = isConnected,
+                        isHostingGroup = connectionState.isGroupOwner,
+                        onConnect = { onConnectPeer(device) }
                     )
                 }
             }
@@ -464,16 +487,18 @@ private fun ConnectedPeerRow(
 @Composable
 private fun RealPeerCard(
     device: WifiP2pDevice,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit
+    isConnected: Boolean,
+    isHostingGroup: Boolean,
+    onConnect: () -> Unit
 ) {
-    val isConnected = device.status == WifiP2pDevice.CONNECTED
-    val isInvited = device.status == WifiP2pDevice.INVITED
+    val isInvited = !isConnected && device.status == WifiP2pDevice.INVITED
     val deviceLabel = device.deviceName.ifBlank { device.deviceAddress }
     val statusLabel = when {
-        isConnected -> "Connected"
+        isConnected && isHostingGroup -> "Connected • In your hosted group"
+        isConnected && device.isGroupOwner -> "Connected • Group host"
+        isConnected -> "Connected via Wi-Fi Direct"
         isInvited -> "Waiting for acceptance…"
-        device.isGroupOwner -> "Hosting a group • Tap Connect to join"
+        device.isGroupOwner -> "Hosting a group • Tap Join"
         device.status == WifiP2pDevice.AVAILABLE -> "Available"
         device.status == WifiP2pDevice.FAILED -> "Connection failed"
         device.status == WifiP2pDevice.UNAVAILABLE -> "Unavailable"
@@ -483,7 +508,16 @@ private fun RealPeerCard(
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface
+        color = if (isConnected) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        border = if (isConnected) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+        } else {
+            null
+        }
     ) {
         Row(
             modifier = Modifier
@@ -522,12 +556,29 @@ private fun RealPeerCard(
             }
 
             if (isConnected) {
-                OutlinedButton(
-                    onClick = onDisconnect,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f))
                 ) {
-                    Text("Leave", fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Connected",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Connected",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
             } else {
                 Button(

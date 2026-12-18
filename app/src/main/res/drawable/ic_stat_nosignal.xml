@@ -1,0 +1,32 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Outer signal arc -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M5.5,7.2 A8.8,8.8 0 0,1 18.5,7.2"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Inner signal arc -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M8.3,9.7 A5.2,5.2 0 0,1 15.7,9.7"
+        android:strokeWidth="1.9"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Beacon dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,11.6 A1.6,1.6 0 1,0 12,14.8 A1.6,1.6 0 1,0 12,11.6 Z" />
+    <!-- Shelter chevron -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M5,19.5 L12,14.2 L19,19.5"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

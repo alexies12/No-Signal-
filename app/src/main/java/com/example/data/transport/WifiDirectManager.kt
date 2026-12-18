@@ -43,6 +43,30 @@ data class P2pConnectionState(
             1 -> connectedDevices.first().deviceName.ifBlank { connectedDevices.first().deviceAddress }
             else -> "${connectedDevices.size} phones"
         }
+
+    /**
+     * Checks whether a discovered Wi-Fi Direct peer is currently connected in this group.
+     * Android OEMs sometimes leave WifiP2pDevice.status stale or flip the first MAC octet
+     * between discovery and group interfaces, so we match status, MAC, 5-octet tail, and name.
+     */
+    fun isDeviceConnected(device: WifiP2pDevice, soleDiscoveredGroupOwner: Boolean = false): Boolean {
+        if (device.status == WifiP2pDevice.CONNECTED) return true
+        if (!isConnected) return false
+        val devAddr = device.deviceAddress.trim().lowercase()
+        val devTail = devAddr.substringAfter(':', "")
+        val devName = device.deviceName.trim()
+
+        val matched = connectedDevices.any { linked ->
+            val linkedAddr = linked.deviceAddress.trim().lowercase()
+            val linkedTail = linkedAddr.substringAfter(':', "")
+            val linkedName = linked.deviceName.trim()
+            (devAddr.isNotBlank() && devAddr == linkedAddr) ||
+                (devTail.length >= 14 && devTail == linkedTail) ||
+                (devName.isNotBlank() && linkedName.isNotBlank() && devName.equals(linkedName, ignoreCase = true))
+        }
+        if (matched) return true
+        return !isGroupOwner && connectedDevices.isEmpty() && device.isGroupOwner && soleDiscoveredGroupOwner
+    }
 }
 
 class WifiDirectManager(context: Context) {
@@ -95,8 +119,11 @@ class WifiDirectManager(context: Context) {
     }
 
     private val peerListListener = WifiP2pManager.PeerListListener { peerList ->
+        val state = _connectionState.value
+        val ownerCount = peerList.deviceList.count { it.isGroupOwner }
         val list = peerList.deviceList.sortedWith(
-            compareByDescending<WifiP2pDevice> { it.isGroupOwner }
+            compareByDescending<WifiP2pDevice> { state.isDeviceConnected(it, ownerCount == 1) }
+                .thenByDescending { it.isGroupOwner }
                 .thenBy { it.deviceName.lowercase() }
         )
         _peers.value = list
@@ -128,8 +155,21 @@ class WifiDirectManager(context: Context) {
                 "Connected to local group."
             }
             requestGroupDetails()
+            refreshPeersQuietly()
         } else {
             _connectionState.value = P2pConnectionState()
+            refreshPeersQuietly()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun refreshPeersQuietly() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        if (!hasNearbyPermission(appContext)) return
+        try {
+            mgr.requestPeers(ch, peerListListener)
+        } catch (_: SecurityException) {
         }
     }
 
@@ -175,6 +215,7 @@ class WifiDirectManager(context: Context) {
                         "Connected to ${devices.first().deviceName}."
                     else -> "Connected to local group."
                 }
+                refreshPeersQuietly()
             }
         } catch (e: SecurityException) {
             Log.w(TAG, "Missing permission requesting group info: ${e.message}")
@@ -341,7 +382,7 @@ class WifiDirectManager(context: Context) {
             mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     _isDiscovering.value = true
-                    _statusMessage.value = "Scanning for nearby phones… keep both phones open to No Signal."
+                    _statusMessage.value = "Scanning for nearby phones… zero internet needed."
                     mgr.requestPeers(ch, peerListListener)
                 }
 
@@ -426,13 +467,13 @@ class WifiDirectManager(context: Context) {
             mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     _connectionState.value = P2pConnectionState()
-                    _statusMessage.value = "Disconnected from local group."
+                    _statusMessage.value = "Left local group."
                 }
 
                 override fun onFailure(reason: Int) {
                     mgr.cancelConnect(ch, null)
                     _connectionState.value = P2pConnectionState()
-                    _statusMessage.value = "Disconnected."
+                    _statusMessage.value = "Ready — not linked to a group."
                 }
             })
         } catch (_: Exception) {

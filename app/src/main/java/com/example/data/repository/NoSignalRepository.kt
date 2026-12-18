@@ -35,6 +35,7 @@ class NoSignalRepository(context: Context) {
 
     companion object {
         private val KEY_RELAY_ENABLED = booleanPreferencesKey("relay_enabled")
+        private val KEY_BACKGROUND_LISTENING_ENABLED = booleanPreferencesKey("background_listening_enabled")
         private const val BACKUP_FILE_NAME = "nosignal_backup.enc"
         private const val MAX_RELAY_PACKETS = 100
         private const val JOINED_BY_CODE_PREFIX = "Joined with invite code"
@@ -63,6 +64,16 @@ class NoSignalRepository(context: Context) {
     suspend fun setRelayEnabled(enabled: Boolean) {
         appContext.noSignalDataStore.edit { prefs ->
             prefs[KEY_RELAY_ENABLED] = enabled
+        }
+    }
+
+    val backgroundListeningEnabledFlow: Flow<Boolean> = appContext.noSignalDataStore.data.map { prefs ->
+        prefs[KEY_BACKGROUND_LISTENING_ENABLED] ?: true
+    }
+
+    suspend fun setBackgroundListeningEnabled(enabled: Boolean) {
+        appContext.noSignalDataStore.edit { prefs ->
+            prefs[KEY_BACKGROUND_LISTENING_ENABLED] = enabled
         }
     }
 
@@ -412,7 +423,8 @@ class NoSignalRepository(context: Context) {
         val incomingMembers = FamilyMemberCodec.parse(incomingMembersJson)
 
         for (inc in incomingMembers) {
-            if (inc.identityId.equals(myId, ignoreCase = true) || inc.status == MemberStatus.SELF) continue
+            if (inc.identityId.equals(myId, ignoreCase = true)) continue
+            if (inc.identityId.isBlank() && inc.status == MemberStatus.SELF) continue
             val validPk = inc.publicKeyHex.takeIf { IdentityCrypto.isValidPublicKeyHex(it) }.orEmpty()
             val idx = merged.indexOfFirst {
                 inc.identityId.isNotBlank() && it.identityId.equals(inc.identityId, ignoreCase = true)
@@ -421,10 +433,12 @@ class NoSignalRepository(context: Context) {
                 val existing = merged[idx]
                 // Never overwrite a pinned public key from a remote sync
                 val safePk = existing.publicKeyHex.ifBlank { validPk }
-                val safeStatus = if (existing.status == MemberStatus.PAIRED || inc.status == MemberStatus.PAIRED) {
-                    MemberStatus.PAIRED
-                } else {
-                    existing.status
+                val safeStatus = when {
+                    existing.status == MemberStatus.SELF -> MemberStatus.SELF
+                    existing.status == MemberStatus.PAIRED ||
+                        inc.status == MemberStatus.PAIRED ||
+                        inc.status == MemberStatus.SELF -> MemberStatus.PAIRED
+                    else -> existing.status
                 }
                 merged[idx] = existing.copy(
                     name = inc.name.ifBlank { existing.name },
@@ -448,12 +462,18 @@ class NoSignalRepository(context: Context) {
             }
         }
 
-        val useIncomingMeta = incomingUpdatedAt >= current.updatedAt
+        val useIncomingMeta = incomingUpdatedAt > 0L && incomingUpdatedAt >= current.updatedAt
+        val isPlaceholderAnnouncement = announcement.startsWith("Joined in person with ") ||
+            announcement.startsWith(JOINED_BY_CODE_PREFIX)
         dao.insertFamilyGroup(
             current.copy(
                 familyName = if (useIncomingMeta && familyName.isNotBlank()) familyName else current.familyName,
                 adminName = if (useIncomingMeta && adminName.isNotBlank()) adminName else current.adminName,
-                announcement = if (useIncomingMeta && announcement.isNotBlank()) announcement else current.announcement,
+                announcement = if (useIncomingMeta && announcement.isNotBlank() && !isPlaceholderAnnouncement) {
+                    announcement
+                } else {
+                    current.announcement
+                },
                 inviteCode = if (useIncomingMeta && inviteCode.isNotBlank()) inviteCode else current.inviteCode,
                 membersJson = FamilyMemberCodec.encode(merged),
                 updatedAt = maxOf(current.updatedAt, incomingUpdatedAt)
@@ -523,7 +543,7 @@ class NoSignalRepository(context: Context) {
             familyName = qr.familyName,
             inviteCode = qr.inviteCode,
             groupKeyBase64 = qr.groupKeyBase64,
-            announcement = "Joined in person with ${qr.inviterName}. Connect on Radar to sync messages.",
+            announcement = "",
             inviterName = qr.inviterName,
             inviterIdentityId = qr.inviterId,
             inviterPublicKeyHex = qr.inviterPublicKeyHex,
@@ -601,7 +621,8 @@ class NoSignalRepository(context: Context) {
                 inviteCode = inviteCode.ifBlank { generateInviteCode() },
                 membersJson = FamilyMemberCodec.encode(members),
                 announcement = announcement,
-                updatedAt = System.currentTimeMillis(),
+                // Start at 0 so the existing host/group metadata wins on first encrypted sync
+                updatedAt = 0L,
                 groupKeyEncrypted = encryptedKey
             )
         )

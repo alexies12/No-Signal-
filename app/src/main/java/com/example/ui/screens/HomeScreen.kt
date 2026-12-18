@@ -12,15 +12,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Handshake
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VpnKey
-import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -51,8 +53,12 @@ fun WarmHomeScreen(
     endorsementsCount: Int,
     relayPacketsCount: Int,
     relayEnabled: Boolean,
+    backgroundListeningEnabled: Boolean,
+    hasNotificationPermission: Boolean,
     connectionState: P2pConnectionState,
     connectedPeers: List<ConnectedPeerProfile>,
+    onToggleBackgroundListening: (Boolean) -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onTabSelect: (String) -> Unit,
     onOpenProfile: () -> Unit
 ) {
@@ -63,21 +69,28 @@ fun WarmHomeScreen(
     val heroBody = when {
         peerCount > 0 -> {
             val extra = if (peerCount > 3) " +${peerCount - 3} more" else ""
-            "Connected offline with $summaryNames$extra. Messages are end-to-end encrypted."
+            "Connected directly with $summaryNames$extra. End-to-end encrypted — zero internet needed."
         }
         connectionState.isHostingGroup ->
-            "You are hosting a local offline group. Ask others to open Radar and tap Scan nearby → Join."
+            "You are hosting a local group. Ask others to open Radar and tap Scan nearby → Join."
         connectionState.isConnected ->
-            "Wi-Fi Direct link active — completing encrypted handshake…"
+            "Direct phone link active — completing encrypted handshake…"
         else ->
-            "Everything stays on your phone. Host or join a group on Radar to chat with family offline."
+            "Everything works with zero internet and stays on your phone. Host or join a group on Radar to message nearby family."
+    }
+
+    val statusIcon = when {
+        peerCount > 0 -> Icons.Default.Lock
+        connectionState.isHostingGroup -> Icons.Default.WifiTethering
+        else -> Icons.Default.CheckCircle
     }
 
     val statusLine = when {
-        peerCount == 1 -> "1 nearby phone connected • Encrypted • No internet"
-        peerCount > 1 -> "$peerCount nearby phones connected • Encrypted • No internet"
-        connectionState.isHostingGroup -> "Hosting group • 0 joined yet • No internet"
-        else -> "0 nearby phones connected • Offline mode"
+        peerCount == 1 -> "Active · 1 phone linked · Zero internet"
+        peerCount > 1 -> "Active · $peerCount phones linked · Zero internet"
+        connectionState.isHostingGroup -> "Active · Hosting group · Zero internet"
+        connectionState.isConnected -> "Active · Linking phone · Zero internet"
+        else -> "Active · Zero internet · 0 phones linked"
     }
 
     Scaffold(
@@ -147,30 +160,38 @@ fun WarmHomeScreen(
                         lineHeight = 20.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isLive) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        }
                     ) {
-                        Icon(
-                            imageVector = if (isLive) Icons.Default.Lock else Icons.Default.WifiOff,
-                            contentDescription = null,
-                            tint = if (isLive) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = statusLine,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isLive) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = statusIcon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = statusLine,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isLive) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -288,6 +309,73 @@ fun WarmHomeScreen(
                         .testTag("home_card_relay"),
                     onClick = { onTabSelect("relay") }
                 )
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_card_background_alerts"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NotificationsActive,
+                            contentDescription = null,
+                            tint = if (backgroundListeningEnabled) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background alerts",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when {
+                                    backgroundListeningEnabled && !hasNotificationPermission ->
+                                        "Allow notifications to see alerts while minimized"
+                                    backgroundListeningEnabled ->
+                                        "On · Receives messages while app is minimized"
+                                    else ->
+                                        "Off · Only receives while app is open"
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = backgroundListeningEnabled,
+                            onCheckedChange = onToggleBackgroundListening,
+                            modifier = Modifier.testTag("home_background_alerts_switch")
+                        )
+                    }
+                    if (backgroundListeningEnabled && !hasNotificationPermission) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        FilledTonalButton(
+                            onClick = onRequestNotificationPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("home_allow_notifications_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Allow notifications", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
 
             Surface(

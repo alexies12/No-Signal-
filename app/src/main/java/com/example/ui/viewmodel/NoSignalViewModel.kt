@@ -17,6 +17,9 @@ import com.example.data.transport.P2pPacket
 import com.example.data.transport.PeerSummary
 import com.example.data.transport.WifiDirectManager
 import com.example.data.transport.WifiDirectTransportService
+import com.example.service.NoSignalBackgroundService
+import com.example.service.NoSignalNotificationManager
+import com.example.util.hasNearbyPermission
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,6 +45,8 @@ data class ConnectedPeerProfile(
     val ipAddress: String = "",
     val isDirectLink: Boolean = true,
     val isSameFamily: Boolean = false,
+    val familyIdHash: String = "",
+    val missedPings: Int = 0,
     val lastSeenMs: Long = System.currentTimeMillis()
 )
 
@@ -55,8 +60,18 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     private val seenPacketIds = LinkedHashSet<String>()
     private val seenLock = Any()
 
+    private var serverJob: Job? = null
     private var helloJob: Job? = null
     private var keepaliveJob: Job? = null
+
+    @Volatile
+    private var isAppInForeground: Boolean = false
+
+    @Volatile
+    private var activeTab: String = "home"
+
+    @Volatile
+    private var backgroundPrefLoaded: Boolean = false
 
     private val _connectedPeers = MutableStateFlow<List<ConnectedPeerProfile>>(emptyList())
     val connectedPeers: StateFlow<List<ConnectedPeerProfile>> = _connectedPeers.asStateFlow()
@@ -101,6 +116,9 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     val relayEnabled = repository.relayEnabledFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
+    val backgroundListeningEnabled = repository.backgroundListeningEnabledFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
     val endorsements = repository.endorsementsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -120,15 +138,15 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
             repository.ensureIdentityAndKeysReady()
         }
 
-        wifiDirectManager.registerReceiver()
+        ensureListening()
 
-        // Start concurrent local TCP listener for encrypted Wi-Fi Direct packets
         viewModelScope.launch {
-            transportService.startServer { rawLine, remoteIp ->
-                viewModelScope.launch {
-                    handleIncomingPacket(rawLine, remoteIp, isFromRelay = false)
+            repository.backgroundListeningEnabledFlow
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    backgroundPrefLoaded = true
+                    syncBackgroundService(overrideEnabled = enabled)
                 }
-            }
         }
 
         // React only to structural connection changes so peerDeviceName refreshes never cancel handshake
@@ -168,16 +186,104 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     if (state.isConnected && !state.isGroupOwner && !ownerIp.isNullOrBlank()) {
                         sendHelloToIp(ownerIp, requiresReply = true)
                     }
+                    syncBackgroundService()
                 }
+        }
+    }
+
+    fun ensureListening() {
+        wifiDirectManager.registerReceiver()
+        if (serverJob?.isActive != true) {
+            serverJob = viewModelScope.launch {
+                transportService.startServer { rawLine, remoteIp ->
+                    viewModelScope.launch {
+                        handleIncomingPacket(rawLine, remoteIp, isFromRelay = false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopListening() {
+        helloJob?.cancel()
+        keepaliveJob?.cancel()
+        serverJob?.cancel()
+        serverJob = null
+        wifiDirectManager.unregisterReceiver()
+        transportService.stopServer()
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground) {
+            ensureListening()
+            clearNotificationsForTab(activeTab)
+            if (backgroundPrefLoaded) {
+                syncBackgroundService()
+            }
+        }
+    }
+
+    fun setActiveTab(tab: String) {
+        activeTab = tab
+        if (isAppInForeground) {
+            clearNotificationsForTab(tab)
+        }
+    }
+
+    fun syncBackgroundService(overrideEnabled: Boolean? = null) {
+        val enabled = overrideEnabled ?: backgroundListeningEnabled.value
+        if (!enabled) {
+            NoSignalBackgroundService.stop(appContext)
+            return
+        }
+        val ready = identityUiState.value is IdentityUiState.Ready
+        if (isAppInForeground && ready && hasNearbyPermission(appContext)) {
+            NoSignalBackgroundService.start(appContext)
+        }
+    }
+
+    fun setBackgroundListeningEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            backgroundPrefLoaded = true
+            repository.setBackgroundListeningEnabled(enabled)
+            if (enabled) {
+                ensureListening()
+                syncBackgroundService(overrideEnabled = true)
+                _uiMessages.tryEmit("Background receiving is on.")
+            } else {
+                NoSignalBackgroundService.stop(appContext)
+                _uiMessages.tryEmit("Background receiving turned off.")
+            }
+        }
+    }
+
+    fun onBackgroundServiceStoppedByUser() {
+        viewModelScope.launch {
+            backgroundPrefLoaded = true
+            repository.setBackgroundListeningEnabled(false)
+            if (!isAppInForeground) {
+                stopListening()
+            }
+        }
+    }
+
+    fun onNotificationPermissionGranted() {
+        syncBackgroundService()
+    }
+
+    private fun clearNotificationsForTab(tab: String) {
+        when (tab) {
+            "family_chat" -> NoSignalNotificationManager.clearFamilyMessages(appContext)
+            "messages" -> NoSignalNotificationManager.clearDirectMessages(appContext)
+            "family" -> NoSignalNotificationManager.clearInvites(appContext)
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        helloJob?.cancel()
-        keepaliveJob?.cancel()
-        wifiDirectManager.unregisterReceiver()
-        transportService.stopServer()
+        NoSignalBackgroundService.stop(appContext)
+        stopListening()
     }
 
     private fun publishPeers() {
@@ -239,13 +345,13 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun sendHelloWithRetry(targetIp: String) {
         delay(400) // Allow Android DHCP/p2p0 address assignment to settle
-        repeat(5) { attempt ->
+        repeat(8) { attempt ->
             val sent = sendHelloToIp(targetIp, requiresReply = true)
             if (sent) {
-                syncPendingWithAllPeers()
+                flushPendingDirectAndRelay(targetIp)
                 return
             }
-            if (attempt < 4) delay(1500)
+            if (attempt < 7) delay(1500)
         }
     }
 
@@ -268,9 +374,16 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 val snapshot = peerTable.values.filter { it.isDirectLink && it.ipAddress.isNotBlank() }
                 for (peer in snapshot) {
                     val ok = transportService.sendMessageToPeer(peer.ipAddress, pingLine)
-                    if (!ok) {
-                        peerTable.remove(peer.identityId)
-                        removedAny = true
+                    if (ok) {
+                        peerTable[peer.identityId] = peer.copy(missedPings = 0, lastSeenMs = System.currentTimeMillis())
+                    } else {
+                        val misses = peer.missedPings + 1
+                        if (misses >= 2) {
+                            peerTable.remove(peer.identityId)
+                            removedAny = true
+                        } else {
+                            peerTable[peer.identityId] = peer.copy(missedPings = misses)
+                        }
                     }
                 }
                 if (removedAny) {
@@ -283,7 +396,10 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     if (peerTable.isEmpty()) {
                         sendHelloToIp(ownerIp, requiresReply = true)
                     } else {
-                        transportService.sendMessageToPeer(ownerIp, pingLine)
+                        val ok = transportService.sendMessageToPeer(ownerIp, pingLine)
+                        if (!ok) {
+                            sendHelloToIp(ownerIp, requiresReply = true)
+                        }
                     }
                 }
             }
@@ -309,7 +425,7 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                         identityId = p.identityId,
                         displayName = p.displayName,
                         publicKeyHex = p.publicKeyHex,
-                        familyIdHash = if (p.isSameFamily) myFamHash else ""
+                        familyIdHash = p.familyIdHash.ifBlank { if (p.isSameFamily) myFamHash else "" }
                     )
                 )
             }
@@ -370,17 +486,24 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
             is P2pPacket.Ping -> {
                 if (!isFromRelay && remoteIp.isNotBlank() && myId.isNotBlank()) {
                     transportService.sendMessageToPeer(remoteIp, P2pPacket.Pong(myId).toJsonLine())
+                    // Auto-heal peer table if a previously connected peer was pruned after a brief timeout
+                    val existing = peerTable[packet.senderId]
+                    if (existing == null) {
+                        sendHelloToIp(remoteIp, requiresReply = true)
+                    } else {
+                        peerTable[packet.senderId] = existing.copy(missedPings = 0, lastSeenMs = System.currentTimeMillis())
+                    }
                 }
             }
 
             is P2pPacket.Pong -> {
                 peerTable[packet.senderId]?.let { existing ->
-                    peerTable[packet.senderId] = existing.copy(lastSeenMs = System.currentTimeMillis())
+                    peerTable[packet.senderId] = existing.copy(missedPings = 0, lastSeenMs = System.currentTimeMillis())
                 }
             }
 
             is P2pPacket.Hello -> {
-                if (isFromRelay || packet.senderId == myId) return
+                if (isFromRelay || packet.senderId.equals(myId, ignoreCase = true)) return
                 val pubKey = IdentityCrypto.loadPublicKey(packet.publicKeyHex) ?: return
                 val sigBytes = try {
                     IdentityCrypto.fromBase64(packet.signatureBase64)
@@ -404,7 +527,9 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 val myFamHash = myFamilyIdHash()
                 val sameFamily = myFamHash.isNotBlank() && myFamHash == packet.familyIdHash
                 val peerName = packet.senderName.ifBlank { "Nearby phone" }
-                val wasKnown = peerTable.containsKey(packet.senderId)
+                val existing = peerTable[packet.senderId]
+                val wasKnown = existing != null
+                val becameSameFamily = sameFamily && (existing?.isSameFamily != true)
 
                 peerTable[packet.senderId] = ConnectedPeerProfile(
                     identityId = packet.senderId,
@@ -413,6 +538,8 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     ipAddress = remoteIp,
                     isDirectLink = true,
                     isSameFamily = sameFamily,
+                    familyIdHash = packet.familyIdHash,
+                    missedPings = 0,
                     lastSeenMs = System.currentTimeMillis()
                 )
                 publishPeers()
@@ -423,7 +550,7 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 if (isHub) {
                     broadcastPeerDirectory()
                 }
-                if (!wasKnown || packet.requiresReply) {
+                if (!wasKnown || packet.requiresReply || becameSameFamily) {
                     if (sameFamily) {
                         sendFamilySync()
                         sendRecentChatCatchUp(remoteIp)
@@ -437,21 +564,28 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 val myFamHash = myFamilyIdHash()
                 val ownerIp = connectionState.value.groupOwnerAddress.orEmpty()
                 val activeIds = mutableSetOf<String>()
+                var anyNewFamilyMember = false
 
                 for (summary in packet.peers) {
-                    if (summary.identityId == myId) continue
+                    if (summary.identityId.equals(myId, ignoreCase = true)) continue
                     if (!IdentityCrypto.isValidPublicKeyHex(summary.publicKeyHex)) continue
                     if (repository.isKeyPinnedAndMismatched(summary.identityId, summary.publicKeyHex)) continue
                     activeIds.add(summary.identityId)
-                    val isHost = summary.identityId == packet.senderId
+                    val isHost = summary.identityId.equals(packet.senderId, ignoreCase = true)
                     val existing = peerTable[summary.identityId]
+                    val sameFamily = myFamHash.isNotBlank() && myFamHash == summary.familyIdHash
+                    if (sameFamily && existing?.isSameFamily != true) {
+                        anyNewFamilyMember = true
+                    }
                     peerTable[summary.identityId] = ConnectedPeerProfile(
                         identityId = summary.identityId,
                         displayName = summary.displayName.ifBlank { existing?.displayName ?: "Nearby phone" },
                         publicKeyHex = summary.publicKeyHex,
                         ipAddress = if (isHost) ownerIp else "",
                         isDirectLink = isHost,
-                        isSameFamily = myFamHash.isNotBlank() && myFamHash == summary.familyIdHash,
+                        isSameFamily = sameFamily,
+                        familyIdHash = summary.familyIdHash,
+                        missedPings = 0,
                         lastSeenMs = System.currentTimeMillis()
                     )
                 }
@@ -459,13 +593,17 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 peerTable.keys.removeAll { it !in activeIds }
                 publishPeers()
                 if (ownerIp.isNotBlank()) {
+                    if (anyNewFamilyMember) {
+                        sendFamilySync()
+                        sendRecentChatCatchUp(ownerIp)
+                    }
                     flushPendingDirectAndRelay(ownerIp)
                 }
             }
 
             is P2pPacket.FamilyInvite -> {
                 if (packet.inviteId.isBlank() || !markPacketSeen("inv:${packet.inviteId}")) return
-                if (packet.targetId != myId) {
+                if (!packet.targetId.equals(myId, ignoreCase = true)) {
                     if (isHub && !isFromRelay) routePacketToTarget(packet.targetId, rawLine, excludeIp = remoteIp)
                     return
                 }
@@ -492,11 +630,12 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 val groupKey = obj.optString("groupKeyBase64").trim()
                 if (!IdentityCrypto.isValidGroupKey(groupKey)) return
 
+                val invitedFamilyName = obj.optString("familyName").trim().ifBlank { "Family Circle" }
                 repository.savePendingInvite(
                     PendingFamilyInviteEntity(
                         id = packet.inviteId,
                         familyId = obj.optString("familyId").trim(),
-                        familyName = obj.optString("familyName").trim().ifBlank { "Family Circle" },
+                        familyName = invitedFamilyName,
                         inviteCode = obj.optString("inviteCode").trim(),
                         senderName = packet.senderName.ifBlank { "Nearby phone" },
                         senderIdentityId = packet.senderId,
@@ -508,13 +647,22 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                         membersJson = obj.optString("membersJson", "[]")
                     )
                 )
+                if (!isAppInForeground || activeTab != "family") {
+                    NoSignalNotificationManager.showFamilyInvite(
+                        context = appContext,
+                        senderName = packet.senderName.ifBlank { "Nearby phone" },
+                        familyName = invitedFamilyName
+                    )
+                }
                 _uiMessages.tryEmit("${packet.senderName} sent an encrypted family invite. Open Family to reply.")
             }
 
             is P2pPacket.FamilyAccept -> {
-                if (packet.inviteId.isBlank() || !markPacketSeen("acc:${packet.inviteId}")) return
-                if (packet.targetId != myId) {
-                    if (isHub && !isFromRelay) routePacketToTarget(packet.targetId, rawLine, excludeIp = remoteIp)
+                if (packet.inviteId.isBlank()) return
+                if (!packet.targetId.equals(myId, ignoreCase = true)) {
+                    if (isHub && !isFromRelay && markPacketSeen("fwd:acc:${packet.inviteId}")) {
+                        routePacketToTarget(packet.targetId, rawLine, excludeIp = remoteIp)
+                    }
                     return
                 }
                 if (unlocked == null) return
@@ -534,27 +682,54 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 } catch (_: Exception) {
                     return
                 }
+                val currentGroup = repository.getFamilyGroupSync() ?: return
+                val myGroupKey = repository.getUnlockedGroupKeySync()
+                val acceptedFamilyId = obj.optString("familyId").trim()
+                if (acceptedFamilyId.isNotBlank() && acceptedFamilyId != currentGroup.id) return
+
+                // Require proof of the shared 256-bit group key for QR-based accepts (or whenever provided)
+                val providedProof = obj.optString("groupKeyProof").trim()
+                val expectedProof = if (!myGroupKey.isNullOrBlank()) {
+                    groupKeyProof(currentGroup.id, myGroupKey)
+                } else {
+                    ""
+                }
+                val isQrAccept = packet.inviteId.startsWith("qr-")
+                if (isQrAccept && (expectedProof.isEmpty() || providedProof != expectedProof)) return
+                if (providedProof.isNotEmpty() && expectedProof.isNotEmpty() && providedProof != expectedProof) return
+
+                val alreadyHandled = !markPacketSeen("acc:${packet.inviteId}")
                 repository.addOrUpdateFamilyMember(
                     name = packet.senderName.ifBlank { "Family Member" },
                     role = obj.optString("senderRole").trim(),
                     identityId = packet.senderId,
                     publicKeyHex = packet.senderPublicKeyHex,
-                    status = MemberStatus.PAIRED
+                    status = MemberStatus.PAIRED,
+                    verifiedInPerson = isQrAccept
                 )
-                peerTable[packet.senderId]?.let { existing ->
-                    peerTable[packet.senderId] = existing.copy(isSameFamily = true)
-                    publishPeers()
-                }
+                markPeerAsSameFamily(packet.senderId, packet.senderName, packet.senderPublicKeyHex, remoteIp)
                 sendFamilySync()
                 if (remoteIp.isNotBlank()) {
                     sendRecentChatCatchUp(remoteIp)
                 }
-                _uiMessages.tryEmit("${packet.senderName} joined your encrypted family circle!")
+                if (isHub) {
+                    broadcastPeerDirectory()
+                }
+                if (!alreadyHandled) {
+                    if (!isAppInForeground || (activeTab != "family" && activeTab != "family_chat")) {
+                        NoSignalNotificationManager.showFamilyMemberJoined(
+                            context = appContext,
+                            memberName = packet.senderName.ifBlank { "Family member" },
+                            familyName = currentGroup.familyName.ifBlank { "your family circle" }
+                        )
+                    }
+                    _uiMessages.tryEmit("${packet.senderName} joined your encrypted family circle!")
+                }
             }
 
             is P2pPacket.FamilyDecline -> {
                 if (packet.inviteId.isBlank() || !markPacketSeen("dec:${packet.inviteId}")) return
-                if (packet.targetId != myId) {
+                if (!packet.targetId.equals(myId, ignoreCase = true)) {
                     if (isHub && !isFromRelay) routePacketToTarget(packet.targetId, rawLine, excludeIp = remoteIp)
                     return
                 }
@@ -562,13 +737,14 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
             }
 
             is P2pPacket.FamilySync -> {
-                if (packet.syncId.isBlank() || !markPacketSeen("sync:${packet.syncId}")) return
-                if (isHub && !isFromRelay) {
+                if (packet.syncId.isBlank()) return
+                if (isHub && !isFromRelay && markPacketSeen("fwd:sync:${packet.syncId}")) {
                     broadcastToDirectPeers(rawLine, excludeIp = remoteIp)
                 }
                 val group = repository.getFamilyGroupSync() ?: return
                 if (group.id != packet.familyId) return
                 val groupKey = repository.getUnlockedGroupKeySync() ?: return
+                if (!markPacketSeen("sync:${packet.syncId}")) return
                 val senderPub = IdentityCrypto.loadPublicKey(packet.senderPublicKeyHex) ?: return
                 if (repository.isKeyPinnedAndMismatched(packet.senderId, packet.senderPublicKeyHex)) return
 
@@ -584,6 +760,7 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                 } catch (_: Exception) {
                     return
                 }
+                val beforeCount = FamilyMemberCodec.parse(group.membersJson).size
                 repository.mergeSyncedFamily(
                     familyId = packet.familyId,
                     familyName = obj.optString("familyName"),
@@ -591,19 +768,41 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     announcement = obj.optString("announcement"),
                     inviteCode = obj.optString("inviteCode"),
                     incomingMembersJson = obj.optString("membersJson", "[]"),
-                    incomingUpdatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                    incomingUpdatedAt = obj.optLong("updatedAt", 0L)
                 )
+                // Sender cryptographically proved possession of the group key + signed this sync
+                if (!packet.senderId.equals(myId, ignoreCase = true)) {
+                    val peerName = peerTable[packet.senderId]?.displayName?.ifBlank { "Family Member" }
+                        ?: FamilyMemberCodec.parse(obj.optString("membersJson", "[]"))
+                            .firstOrNull { it.identityId.equals(packet.senderId, ignoreCase = true) }
+                            ?.name
+                            ?.ifBlank { "Family Member" }
+                        ?: "Family Member"
+                    repository.addOrUpdateFamilyMember(
+                        name = peerName,
+                        identityId = packet.senderId,
+                        publicKeyHex = packet.senderPublicKeyHex,
+                        status = MemberStatus.PAIRED
+                    )
+                    val changedPeer = markPeerAsSameFamily(packet.senderId, peerName, packet.senderPublicKeyHex, remoteIp)
+                    val afterCount = FamilyMemberCodec.parse(repository.getFamilyGroupSync()?.membersJson).size
+                    if (isHub && (changedPeer || afterCount > beforeCount)) {
+                        broadcastPeerDirectory()
+                    }
+                }
             }
 
             is P2pPacket.FamilyChat -> {
-                if (packet.messageId.isBlank() || !markPacketSeen("fchat:${packet.messageId}")) return
-                // Group owner forwards encrypted group messages to all other connected phones
-                if (isHub && !isFromRelay) {
+                if (packet.messageId.isBlank()) return
+                // Group owner forwards encrypted group messages once to all other connected phones
+                if (isHub && !isFromRelay && markPacketSeen("fwd:fchat:${packet.messageId}")) {
                     broadcastToDirectPeers(rawLine, excludeIp = remoteIp)
                 }
                 val group = repository.getFamilyGroupSync()
                 val groupKey = repository.getUnlockedGroupKeySync()
-                if (group != null && group.id == packet.familyId && groupKey != null && packet.senderId != myId) {
+                if (group != null && group.id == packet.familyId && groupKey != null &&
+                    !packet.senderId.equals(myId, ignoreCase = true)
+                ) {
                     val senderPub = IdentityCrypto.loadPublicKey(packet.senderPublicKeyHex) ?: return
                     if (repository.isKeyPinnedAndMismatched(packet.senderId, packet.senderPublicKeyHex)) return
                     val plain = E2eeCrypto.decryptFromGroup(
@@ -620,7 +819,8 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     val text = obj.optString("text").trim()
                     val senderName = obj.optString("senderName").trim().ifBlank { "Family Member" }
                     if (text.isNotEmpty()) {
-                        repository.insertIncomingFamilyChatIfNew(
+                        // Room ignores duplicate IDs; always ACK live packets in case an earlier ACK dropped
+                        val inserted = repository.insertIncomingFamilyChatIfNew(
                             id = packet.messageId,
                             senderId = packet.senderId,
                             senderName = senderName,
@@ -628,11 +828,32 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                             timestamp = packet.timestamp,
                             isEncrypted = true
                         )
+                        // Ensure verified sender is also listed as paired in our family roster
+                        val alreadyPaired = FamilyMemberCodec.parse(group.membersJson).any {
+                            it.identityId.equals(packet.senderId, ignoreCase = true) && it.status == MemberStatus.PAIRED
+                        }
+                        if (!alreadyPaired) {
+                            repository.addOrUpdateFamilyMember(
+                                name = senderName,
+                                identityId = packet.senderId,
+                                publicKeyHex = packet.senderPublicKeyHex,
+                                status = MemberStatus.PAIRED
+                            )
+                            markPeerAsSameFamily(packet.senderId, senderName, packet.senderPublicKeyHex, remoteIp)
+                        }
                         if (myId.isNotBlank() && !isFromRelay) {
                             val ack = P2pPacket.ChatAck(packet.messageId, packet.senderId, myId).toJsonLine()
                             if (!routePacketToTarget(packet.senderId, ack) && remoteIp.isNotBlank()) {
                                 transportService.sendMessageToPeer(remoteIp, ack)
                             }
+                        }
+                        if (inserted && (!isAppInForeground || activeTab != "family_chat")) {
+                            NoSignalNotificationManager.showFamilyMessage(
+                                context = appContext,
+                                familyName = group.familyName.ifBlank { "Family Chat" },
+                                senderName = senderName,
+                                messageText = text
+                            )
                         }
                     }
                 } else if (relayEnabled.value && group?.id != packet.familyId && !isFromRelay) {
@@ -704,6 +925,13 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                             }
                         }
                         if (inserted) {
+                            if (!isAppInForeground || activeTab != "messages") {
+                                NoSignalNotificationManager.showDirectMessage(
+                                    context = appContext,
+                                    senderName = senderName,
+                                    messageText = text
+                                )
+                            }
                             _uiMessages.tryEmit("New encrypted message from $senderName.")
                         }
                     }
@@ -897,6 +1125,55 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun groupKeyProof(familyId: String, groupKeyBase64: String): String =
+        IdentityCrypto.hashMessage("nosignal-fam-proof-v1:$familyId:${groupKeyBase64.trim()}").take(32)
+
+    private suspend fun markPeerAsSameFamily(
+        identityId: String,
+        displayName: String,
+        publicKeyHex: String,
+        remoteIp: String
+    ): Boolean {
+        val myFamHash = myFamilyIdHash()
+        val existing = peerTable[identityId]
+        val changed = existing == null || !existing.isSameFamily
+        if (existing != null) {
+            peerTable[identityId] = existing.copy(
+                displayName = displayName.ifBlank { existing.displayName },
+                isSameFamily = true,
+                familyIdHash = myFamHash.ifBlank { existing.familyIdHash },
+                ipAddress = if (remoteIp.isNotBlank() && existing.isDirectLink) remoteIp else existing.ipAddress,
+                missedPings = 0,
+                lastSeenMs = System.currentTimeMillis()
+            )
+            publishPeers()
+        } else if (remoteIp.isNotBlank() && IdentityCrypto.isValidPublicKeyHex(publicKeyHex)) {
+            peerTable[identityId] = ConnectedPeerProfile(
+                identityId = identityId,
+                displayName = displayName.ifBlank { "Family Member" },
+                publicKeyHex = publicKeyHex,
+                ipAddress = remoteIp,
+                isDirectLink = true,
+                isSameFamily = true,
+                familyIdHash = myFamHash
+            )
+            publishPeers()
+        }
+        return changed
+    }
+
+    private suspend fun unpackRelayedPacketsForCurrentFamily() {
+        val myFamHash = myFamilyIdHash()
+        if (myFamHash.isBlank()) return
+        val active = repository.getActiveRelayPacketsSync()
+        for (pkt in active) {
+            if (pkt.destinationHash == myFamHash) {
+                handleIncomingPacket(pkt.payload, remoteIp = "", isFromRelay = true)
+                repository.deleteRelayPacket(pkt.packetId)
+            }
+        }
+    }
+
     private suspend fun syncPendingWithAllPeers() {
         for (ip in directPeerIps()) {
             sendRecentChatCatchUp(ip)
@@ -924,6 +1201,7 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     fun onPermissionStatusChanged(granted: Boolean) {
         if (granted) {
             wifiDirectManager.refreshConnectionAndPeers()
+            syncBackgroundService()
         }
     }
 
@@ -1079,12 +1357,20 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     fun acceptPendingInvite(invite: PendingFamilyInviteEntity) {
         viewModelScope.launch {
             repository.acceptPendingInvite(invite)
+            clearSeenPackets()
+            unpackRelayedPacketsForCurrentFamily()
             val unlocked = repository.getUnlockedIdentitySync()
+            val groupKey = repository.getUnlockedGroupKeySync().orEmpty()
             val senderPub = IdentityCrypto.loadPublicKey(invite.senderPublicKeyHex)
+            markPeerAsSameFamily(invite.senderIdentityId, invite.senderName, invite.senderPublicKeyHex, invite.senderDeviceAddress)
+
             if (unlocked != null && senderPub != null) {
                 val inner = JSONObject().apply {
                     put("familyId", invite.familyId)
                     put("senderRole", unlocked.entity.bio)
+                    if (groupKey.isNotBlank()) {
+                        put("groupKeyProof", groupKeyProof(invite.familyId, groupKey))
+                    }
                 }.toString()
                 val box = E2eeCrypto.encryptForPeer(
                     plaintext = inner,
@@ -1102,13 +1388,26 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     senderPublicKeyHex = unlocked.entity.publicKeyHex,
                     box = box
                 ).toJsonLine()
-                if (!routePacketToTarget(invite.senderIdentityId, accept) && invite.senderDeviceAddress.isNotBlank()) {
-                    transportService.sendMessageToPeer(invite.senderDeviceAddress, accept)
+                var sent = routePacketToTarget(invite.senderIdentityId, accept) ||
+                    (invite.senderDeviceAddress.isNotBlank() && transportService.sendMessageToPeer(invite.senderDeviceAddress, accept))
+                if (!sent) {
+                    delay(600)
+                    sent = routePacketToTarget(invite.senderIdentityId, accept) ||
+                        (invite.senderDeviceAddress.isNotBlank() && transportService.sendMessageToPeer(invite.senderDeviceAddress, accept))
                 }
-                // Re-announce updated familyIdHash to connected peers
-                directPeerIps().forEach { ip -> sendHelloToIp(ip, requiresReply = false) }
+                // Re-announce updated familyIdHash and sync roster/messages with connected peers
+                val ips = directPeerIps()
+                ips.forEach { ip -> sendHelloToIp(ip, requiresReply = true) }
+                sendFamilySync()
+                if (connectionState.value.isGroupOwner) {
+                    broadcastPeerDirectory()
+                }
             }
-            _uiMessages.tryEmit("Joined ${invite.familyName}! Messages are end-to-end encrypted.")
+            if (directPeerIps().isNotEmpty()) {
+                _uiMessages.tryEmit("Joined ${invite.familyName}! Syncing encrypted messages.")
+            } else {
+                _uiMessages.tryEmit("Joined ${invite.familyName}! Connect on Radar to send and receive messages live.")
+            }
         }
     }
 
@@ -1181,8 +1480,51 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
         _pendingQrInvite.value = null
         viewModelScope.launch {
             repository.acceptQrFamilyInvite(invite)
-            directPeerIps().forEach { ip -> sendHelloToIp(ip, requiresReply = true) }
-            _uiMessages.tryEmit("Joined ${invite.familyName} with end-to-end encryption!")
+            clearSeenPackets()
+            unpackRelayedPacketsForCurrentFamily()
+            markPeerAsSameFamily(invite.inviterId, invite.inviterName, invite.inviterPublicKeyHex, remoteIp = "")
+
+            val ips = directPeerIps()
+            if (ips.isNotEmpty()) {
+                val unlocked = repository.getUnlockedIdentitySync()
+                val inviterPub = IdentityCrypto.loadPublicKey(invite.inviterPublicKeyHex)
+                if (unlocked != null && inviterPub != null) {
+                    val qrInviteId = "qr-${UUID.randomUUID()}"
+                    val inner = JSONObject().apply {
+                        put("familyId", invite.familyId)
+                        put("senderRole", unlocked.entity.bio)
+                        put("groupKeyProof", groupKeyProof(invite.familyId, invite.groupKeyBase64))
+                    }.toString()
+                    val box = E2eeCrypto.encryptForPeer(
+                        plaintext = inner,
+                        senderPrivateKey = unlocked.privateKey,
+                        senderPublicKeyHex = unlocked.entity.publicKeyHex,
+                        recipientPublicKey = inviterPub,
+                        recipientPublicKeyHex = invite.inviterPublicKeyHex,
+                        contextAad = "FAMILY_ACCEPT:$qrInviteId:${unlocked.entity.id}:${invite.inviterId}"
+                    )
+                    val acceptLine = P2pPacket.FamilyAccept(
+                        inviteId = qrInviteId,
+                        targetId = invite.inviterId,
+                        senderId = unlocked.entity.id,
+                        senderName = unlocked.entity.displayName,
+                        senderPublicKeyHex = unlocked.entity.publicKeyHex,
+                        box = box
+                    ).toJsonLine()
+                    if (!routePacketToTarget(invite.inviterId, acceptLine)) {
+                        broadcastToDirectPeers(acceptLine)
+                    }
+                }
+                ips.forEach { ip -> sendHelloToIp(ip, requiresReply = true) }
+                sendFamilySync()
+                syncPendingWithAllPeers()
+                if (connectionState.value.isGroupOwner) {
+                    broadcastPeerDirectory()
+                }
+                _uiMessages.tryEmit("Joined ${invite.familyName}! Syncing encrypted messages now.")
+            } else {
+                _uiMessages.tryEmit("Joined ${invite.familyName}! Open Radar next to connect over Wi-Fi Direct so messages deliver live.")
+            }
         }
     }
 

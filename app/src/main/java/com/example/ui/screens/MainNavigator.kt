@@ -27,15 +27,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.crypto.IdentityCrypto
+import com.example.data.room.MemberStatus
 import com.example.ui.viewmodel.IdentityUiState
 import com.example.ui.viewmodel.NoSignalViewModel
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun MainNavigator(
     viewModel: NoSignalViewModel,
     hasNearbyPermission: Boolean,
-    onRequestNearbyPermission: () -> Unit
+    onRequestNearbyPermission: () -> Unit,
+    hasNotificationPermission: Boolean,
+    onRequestNotificationPermission: () -> Unit,
+    openTabRequest: String? = null,
+    onOpenTabHandled: () -> Unit = {}
 ) {
     val identityState by viewModel.identityUiState.collectAsStateWithLifecycle()
     val familyGroup by viewModel.familyGroup.collectAsStateWithLifecycle()
@@ -46,6 +52,7 @@ fun MainNavigator(
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val relayPackets by viewModel.relayPackets.collectAsStateWithLifecycle()
     val relayEnabled by viewModel.relayEnabled.collectAsStateWithLifecycle()
+    val backgroundListeningEnabled by viewModel.backgroundListeningEnabled.collectAsStateWithLifecycle()
     val endorsements by viewModel.endorsements.collectAsStateWithLifecycle()
     val recoveryBackup by viewModel.recoveryBackup.collectAsStateWithLifecycle()
     val pendingQrInvite by viewModel.pendingQrInvite.collectAsStateWithLifecycle()
@@ -119,15 +126,44 @@ fun MainNavigator(
             var currentTab by rememberSaveable { mutableStateOf("home") }
             var showProfileDialog by rememberSaveable { mutableStateOf(false) }
 
-            BackHandler(enabled = currentTab != "home") {
-                currentTab = "home"
+            LaunchedEffect(currentTab) {
+                viewModel.setActiveTab(currentTab)
             }
+
+            LaunchedEffect(openTabRequest) {
+                val allowed = setOf("home", "family", "family_chat", "radar", "messages", "safety", "trust", "relay")
+                if (openTabRequest != null && openTabRequest in allowed) {
+                    currentTab = openTabRequest
+                }
+                if (openTabRequest != null) {
+                    onOpenTabHandled()
+                }
+            }
+
+            BackHandler(enabled = currentTab != "home") {
+                currentTab = if (currentTab == "family_chat") "family" else "home"
+            }
+
+            val isFullScreenChat = currentTab == "family_chat"
 
             Scaffold(
                 contentWindowInsets = WindowInsets(0.dp),
                 containerColor = MaterialTheme.colorScheme.background,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = if (isFullScreenChat) {
+                            Modifier
+                                .navigationBarsPadding()
+                                .imePadding()
+                                .padding(bottom = 72.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
+                },
                 bottomBar = {
+                    if (!isFullScreenChat) {
                     NavigationBar(
                         containerColor = MaterialTheme.colorScheme.surface,
                         tonalElevation = 4.dp
@@ -192,6 +228,7 @@ fun MainNavigator(
                             modifier = Modifier.testTag("nav_safety")
                         )
                     }
+                    }
                 }
             ) { innerPadding ->
                 Box(
@@ -211,8 +248,17 @@ fun MainNavigator(
                                 endorsementsCount = endorsements.size,
                                 relayPacketsCount = relayPackets.size,
                                 relayEnabled = relayEnabled,
+                                backgroundListeningEnabled = backgroundListeningEnabled,
+                                hasNotificationPermission = hasNotificationPermission,
                                 connectionState = connectionState,
                                 connectedPeers = connectedPeers,
+                                onToggleBackgroundListening = { enabled ->
+                                    viewModel.setBackgroundListeningEnabled(enabled)
+                                    if (enabled && !hasNotificationPermission) {
+                                        onRequestNotificationPermission()
+                                    }
+                                },
+                                onRequestNotificationPermission = onRequestNotificationPermission,
                                 onTabSelect = { currentTab = it },
                                 onOpenProfile = { showProfileDialog = true }
                             )
@@ -247,16 +293,18 @@ fun MainNavigator(
                                 onBack = { currentTab = "home" }
                             )
 
-                            "family" -> WarmFamilyScreen(
+                            "family" -> FamilyMembersScreen(
                                 familyGroup = familyGroup,
                                 members = familyMembers,
                                 pendingInvites = pendingInvites,
-                                familyChatMessages = familyChatMessages,
+                                latestMessage = familyChatMessages.lastOrNull(),
+                                messageCount = familyChatMessages.size,
                                 currentUserId = identity.id,
                                 currentUserName = identity.displayName,
                                 myPublicKeyHex = identity.publicKeyHex,
                                 connectionState = connectionState,
                                 connectedPeers = connectedPeers,
+                                onOpenChat = { currentTab = "family_chat" },
                                 onSaveFamily = { name, admin, announcement ->
                                     viewModel.saveFamilyGroup(name, admin, announcement)
                                 },
@@ -277,11 +325,41 @@ fun MainNavigator(
                                 onDeclineInvite = { viewModel.declinePendingInvite(it) },
                                 onBuildFamilyInviteQr = { viewModel.buildFamilyInviteQrPayload() },
                                 onScanQr = { raw -> viewModel.handleScannedQr(raw, addToFamilyIfContact = true) },
-                                onSendChatMessage = { viewModel.sendFamilyChatMessage(it) },
-                                onRetryUnsent = { viewModel.retryUnsentMessages() },
                                 onOpenRadar = { currentTab = "radar" },
                                 onShowMessage = showMessage
                             )
+
+                            "family_chat" -> {
+                                val onlineIds = remember(connectedPeers) {
+                                    connectedPeers.map { it.identityId.uppercase(Locale.ROOT) }.toSet()
+                                }
+                                val onlineFamilyCount = remember(familyMembers, connectedPeers, onlineIds) {
+                                    val pairedOnline = familyMembers.count {
+                                        it.status != MemberStatus.SELF &&
+                                            it.identityId.isNotBlank() &&
+                                            it.identityId.uppercase(Locale.ROOT) in onlineIds
+                                    }
+                                    maxOf(pairedOnline, connectedPeers.count { it.isSameFamily })
+                                }
+                                FamilyChatScreen(
+                                    familyName = familyGroup?.familyName?.takeIf { it.isNotBlank() }
+                                        ?: "${identity.displayName}'s Family",
+                                    announcement = familyGroup?.announcement.orEmpty(),
+                                    memberCount = familyMembers.size.coerceAtLeast(1),
+                                    onlineFamilyCount = onlineFamilyCount,
+                                    pendingInviteCount = pendingInvites.size,
+                                    messages = familyChatMessages,
+                                    currentUserId = identity.id,
+                                    hasGroupKey = !familyGroup?.groupKeyEncrypted.isNullOrBlank(),
+                                    connectedCount = connectedPeers.size,
+                                    isHostingGroup = connectionState.isHostingGroup,
+                                    onSend = { viewModel.sendFamilyChatMessage(it) },
+                                    onRetryUnsent = { viewModel.retryUnsentMessages() },
+                                    onOpenMembers = { currentTab = "family" },
+                                    onOpenRadar = { currentTab = "radar" },
+                                    onBack = { currentTab = "family" }
+                                )
+                            }
 
                             "messages" -> WarmMessagesScreen(
                                 messages = messages,
@@ -334,8 +412,13 @@ fun MainNavigator(
                     icon = { Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                     title = { Text("Join ${invite.familyName}?", fontWeight = FontWeight.Bold) },
                     text = {
+                        val linkNote = if (connectedPeers.isNotEmpty() || connectionState.isConnected) {
+                            "Joining replaces your current family circle, saves their encryption key, and syncs over your active Wi-Fi Direct link."
+                        } else {
+                            "Joining replaces your current family circle and saves their encryption key. After joining, open Radar to connect your phones over Wi-Fi Direct so messages deliver live."
+                        }
                         Text(
-                            text = "${invite.inviterName} (${invite.inviterId}) shared an encrypted invite QR for \"${invite.familyName}\". Joining replaces the current family circle on this phone and saves their encryption key.",
+                            text = "${invite.inviterName} (${invite.inviterId}) shared an encrypted invite QR for \"${invite.familyName}\". $linkNote",
                             fontSize = 13.sp,
                             lineHeight = 18.sp
                         )

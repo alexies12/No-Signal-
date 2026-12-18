@@ -245,7 +245,7 @@ fun ProfileAndRecoveryDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Export a password-protected file to move your profile, family list, encryption keys, emergency notes, and recent chats to another phone — completely offline.",
+                        text = "Export a password-protected file to move your profile, family list, encryption keys, emergency notes, and recent chats to another phone — zero internet needed.",
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

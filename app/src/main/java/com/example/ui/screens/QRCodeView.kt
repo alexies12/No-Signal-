@@ -122,7 +122,7 @@ fun IdentityCodeCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Your offline QR & safety code",
+                text = "Your private QR & safety code",
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp
             )
@@ -196,7 +196,7 @@ fun FamilyInviteQrDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Have your family member open Family → Add → Scan QR code to join \"$familyName\" with the encryption key.",
+                    text = "Have your family member open Family → Scan QR to join \"$familyName\" with the encryption key. After scanning, connect both phones on Radar (if not already linked) so messages deliver live.",
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
