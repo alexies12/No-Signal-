@@ -30,6 +30,7 @@ import com.example.data.crypto.IdentityCrypto
 import com.example.data.room.MemberStatus
 import com.example.ui.viewmodel.IdentityUiState
 import com.example.ui.viewmodel.NoSignalViewModel
+import com.example.ui.viewmodel.PeerUpdateUiState
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -56,6 +57,7 @@ fun MainNavigator(
     val endorsements by viewModel.endorsements.collectAsStateWithLifecycle()
     val recoveryBackup by viewModel.recoveryBackup.collectAsStateWithLifecycle()
     val pendingQrInvite by viewModel.pendingQrInvite.collectAsStateWithLifecycle()
+    val peerUpdateState by viewModel.peerUpdateState.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     val isWifiP2pSupported by viewModel.isWifiP2pSupported.collectAsStateWithLifecycle()
@@ -125,6 +127,7 @@ fun MainNavigator(
             val identity = state.identity
             var currentTab by rememberSaveable { mutableStateOf("home") }
             var showProfileDialog by rememberSaveable { mutableStateOf(false) }
+            var promptedUpdateVersionCode by rememberSaveable { mutableLongStateOf(0L) }
 
             LaunchedEffect(currentTab) {
                 viewModel.setActiveTab(currentTab)
@@ -252,6 +255,11 @@ fun MainNavigator(
                                 hasNotificationPermission = hasNotificationPermission,
                                 connectionState = connectionState,
                                 connectedPeers = connectedPeers,
+                                peerUpdateState = peerUpdateState,
+                                onStartPeerUpdate = { viewModel.requestPeerUpdate(it) },
+                                onCancelPeerUpdate = { viewModel.cancelPeerUpdate() },
+                                onDismissPeerUpdate = { viewModel.dismissPeerUpdate() },
+                                onShowMessage = showMessage,
                                 onToggleBackgroundListening = { enabled ->
                                     viewModel.setBackgroundListeningEnabled(enabled)
                                     if (enabled && !hasNotificationPermission) {
@@ -282,7 +290,12 @@ fun MainNavigator(
                                 onDisconnect = { viewModel.disconnectPeer() },
                                 onInvitePeer = { peer ->
                                     viewModel.sendInviteToPeer(peer.identityId, peer.displayName)
-                                }
+                                },
+                                peerUpdateState = peerUpdateState,
+                                onStartPeerUpdate = { viewModel.requestPeerUpdate(it) },
+                                onCancelPeerUpdate = { viewModel.cancelPeerUpdate() },
+                                onDismissPeerUpdate = { viewModel.dismissPeerUpdate() },
+                                onShowMessage = showMessage
                             )
 
                             "relay" -> RelayScreen(
@@ -432,6 +445,23 @@ fun MainNavigator(
                         TextButton(onClick = { viewModel.dismissQrFamilyInvite() }) {
                             Text("Cancel")
                         }
+                    }
+                )
+            }
+
+            val availableUpdate = peerUpdateState as? PeerUpdateUiState.Available
+            if (availableUpdate != null &&
+                availableUpdate.versionCode != promptedUpdateVersionCode &&
+                pendingQrInvite == null
+            ) {
+                PeerUpdatePromptDialog(
+                    available = availableUpdate,
+                    onDownload = {
+                        promptedUpdateVersionCode = availableUpdate.versionCode
+                        viewModel.requestPeerUpdate(availableUpdate)
+                    },
+                    onLater = {
+                        promptedUpdateVersionCode = availableUpdate.versionCode
                     }
                 )
             }

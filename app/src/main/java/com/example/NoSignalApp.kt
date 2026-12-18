@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import com.example.data.transport.ApkTransferService
 import com.example.service.NoSignalNotificationManager
 import com.example.ui.viewmodel.NoSignalViewModel
 
@@ -25,5 +26,6 @@ class NoSignalApp : Application(), ViewModelStoreOwner {
     override fun onCreate() {
         super.onCreate()
         NoSignalNotificationManager.ensureChannels(this)
+        Thread { ApkTransferService.clearStagedUpdates(this) }.start()
     }
 }

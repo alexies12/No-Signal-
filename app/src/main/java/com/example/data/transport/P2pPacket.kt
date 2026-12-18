@@ -21,7 +21,10 @@ sealed class P2pPacket {
         val familyIdHash: String,
         val timestamp: Long,
         val signatureBase64: String,
-        val requiresReply: Boolean
+        val requiresReply: Boolean,
+        val appVersionCode: Long = 0L,
+        val appVersionName: String = "",
+        val canShareApk: Boolean = false
     ) : P2pPacket() {
         override fun toJsonLine(): String = JSONObject().apply {
             put("v", PROTOCOL_VERSION)
@@ -33,6 +36,9 @@ sealed class P2pPacket {
             put("timestamp", timestamp)
             put("sig", signatureBase64)
             put("reply", requiresReply)
+            if (appVersionCode > 0L) put("verCode", appVersionCode)
+            if (appVersionName.isNotBlank()) put("verName", appVersionName.take(24))
+            if (canShareApk) put("shareApk", true)
         }.toString()
     }
 
@@ -233,6 +239,52 @@ sealed class P2pPacket {
         }.toString()
     }
 
+    data class AppUpdateRequest(
+        val requestId: String,
+        val targetId: String,
+        val senderId: String
+    ) : P2pPacket() {
+        override fun toJsonLine(): String = JSONObject().apply {
+            put("v", PROTOCOL_VERSION)
+            put("type", TYPE_APP_UPDATE_REQ)
+            put("requestId", requestId.take(64))
+            put("targetId", targetId.take(64))
+            put("senderId", senderId.take(64))
+        }.toString()
+    }
+
+    data class AppUpdateOffer(
+        val requestId: String,
+        val targetId: String,
+        val senderId: String,
+        val senderPublicKeyHex: String,
+        val versionCode: Long,
+        val versionName: String,
+        val sizeBytes: Long,
+        val apkSha256: String,
+        val token: String,
+        val port: Int,
+        val error: String = "",
+        val signatureBase64: String
+    ) : P2pPacket() {
+        override fun toJsonLine(): String = JSONObject().apply {
+            put("v", PROTOCOL_VERSION)
+            put("type", TYPE_APP_UPDATE_OFFER)
+            put("requestId", requestId.take(64))
+            put("targetId", targetId.take(64))
+            put("senderId", senderId.take(64))
+            put("senderPublicKeyHex", senderPublicKeyHex)
+            put("verCode", versionCode)
+            put("verName", versionName.take(24))
+            put("size", sizeBytes)
+            put("sha256", apkSha256.take(64))
+            put("token", token.take(64))
+            put("port", port)
+            if (error.isNotBlank()) put("err", error.take(160))
+            put("sig", signatureBase64)
+        }.toString()
+    }
+
     companion object {
         const val PROTOCOL_VERSION = 2
         const val TYPE_HELLO = "HELLO"
@@ -248,6 +300,8 @@ sealed class P2pPacket {
         const val TYPE_RELAY = "RELAY"
         const val TYPE_PING = "PING"
         const val TYPE_PONG = "PONG"
+        const val TYPE_APP_UPDATE_REQ = "APP_UPDATE_REQ"
+        const val TYPE_APP_UPDATE_OFFER = "APP_UPDATE_OFFER"
 
         fun helloSignatureInput(
             senderId: String,
@@ -256,6 +310,20 @@ sealed class P2pPacket {
             familyIdHash: String,
             timestamp: Long
         ): ByteArray = "nosignal-hello-v2:$senderId:${senderName.take(60)}:$publicKeyHex:$familyIdHash:$timestamp"
+            .toByteArray(Charsets.UTF_8)
+
+        fun appUpdateOfferSignatureInput(
+            requestId: String,
+            targetId: String,
+            senderId: String,
+            versionCode: Long,
+            versionName: String,
+            sizeBytes: Long,
+            apkSha256: String,
+            token: String,
+            port: Int,
+            error: String
+        ): ByteArray = "nosignal-update-offer-v1:$requestId:$targetId:$senderId:$versionCode:${versionName.take(24)}:$sizeBytes:$apkSha256:$token:$port:${error.take(160)}"
             .toByteArray(Charsets.UTF_8)
 
         fun parse(line: String): P2pPacket? {
@@ -275,7 +343,10 @@ sealed class P2pPacket {
                             familyIdHash = obj.optString("familyIdHash").trim().take(32),
                             timestamp = obj.optLong("timestamp", 0L),
                             signatureBase64 = sig,
-                            requiresReply = obj.optBoolean("reply", false)
+                            requiresReply = obj.optBoolean("reply", false),
+                            appVersionCode = obj.optLong("verCode", 0L).coerceAtLeast(0L),
+                            appVersionName = obj.optString("verName").trim().take(24),
+                            canShareApk = obj.optBoolean("shareApk", false)
                         )
                     }
 
@@ -392,6 +463,28 @@ sealed class P2pPacket {
 
                     TYPE_PING -> Ping(obj.optString("senderId").trim())
                     TYPE_PONG -> Pong(obj.optString("senderId").trim())
+
+                    TYPE_APP_UPDATE_REQ -> AppUpdateRequest(
+                        requestId = obj.optString("requestId").trim().take(64),
+                        targetId = obj.optString("targetId").trim().take(64),
+                        senderId = obj.optString("senderId").trim().take(64)
+                    )
+
+                    TYPE_APP_UPDATE_OFFER -> AppUpdateOffer(
+                        requestId = obj.optString("requestId").trim().take(64),
+                        targetId = obj.optString("targetId").trim().take(64),
+                        senderId = obj.optString("senderId").trim().take(64),
+                        senderPublicKeyHex = obj.optString("senderPublicKeyHex").trim(),
+                        versionCode = obj.optLong("verCode", 0L).coerceAtLeast(0L),
+                        versionName = obj.optString("verName").trim().take(24),
+                        sizeBytes = obj.optLong("size", 0L).coerceAtLeast(0L),
+                        apkSha256 = obj.optString("sha256").trim().lowercase().take(64),
+                        token = obj.optString("token").trim().lowercase().take(64),
+                        port = obj.optInt("port", 0),
+                        error = obj.optString("err").trim().take(160),
+                        signatureBase64 = obj.optString("sig").trim()
+                    )
+
                     else -> null
                 }
             } catch (_: Exception) {

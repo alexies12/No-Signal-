@@ -12,6 +12,7 @@ import com.example.data.crypto.SecureKeyManager
 import com.example.data.repository.NoSignalRepository
 import com.example.data.repository.UnlockedIdentity
 import com.example.data.room.*
+import com.example.data.transport.ApkTransferService
 import com.example.data.transport.P2pConnectionState
 import com.example.data.transport.P2pPacket
 import com.example.data.transport.PeerSummary
@@ -38,6 +39,43 @@ sealed interface IdentityUiState {
     data class Ready(val identity: LocalIdentityEntity) : IdentityUiState
 }
 
+sealed interface PeerUpdateUiState {
+    data object None : PeerUpdateUiState
+    data class Available(
+        val peerId: String,
+        val peerName: String,
+        val versionCode: Long,
+        val versionName: String
+    ) : PeerUpdateUiState
+    data class Requesting(val peerName: String, val versionName: String) : PeerUpdateUiState
+    data class Downloading(
+        val peerName: String,
+        val versionName: String,
+        val progress: Float,
+        val bytesRead: Long,
+        val totalBytes: Long
+    ) : PeerUpdateUiState
+    data object Verifying : PeerUpdateUiState
+    data class ReadyToInstall(
+        val versionCode: Long,
+        val versionName: String,
+        val apkPath: String
+    ) : PeerUpdateUiState
+    data class Failed(
+        val message: String,
+        val retryPeer: Available? = null
+    ) : PeerUpdateUiState
+}
+
+private data class PendingUpdateRequest(
+    val requestId: String,
+    val peerId: String,
+    val peerName: String,
+    val peerPublicKeyHex: String,
+    val peerIp: String,
+    val available: PeerUpdateUiState.Available
+)
+
 data class ConnectedPeerProfile(
     val identityId: String,
     val displayName: String,
@@ -47,7 +85,10 @@ data class ConnectedPeerProfile(
     val isSameFamily: Boolean = false,
     val familyIdHash: String = "",
     val missedPings: Int = 0,
-    val lastSeenMs: Long = System.currentTimeMillis()
+    val lastSeenMs: Long = System.currentTimeMillis(),
+    val appVersionCode: Long = 0L,
+    val appVersionName: String = "",
+    val canShareApk: Boolean = false
 )
 
 class NoSignalViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,6 +96,7 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     private val repository = NoSignalRepository(application)
     private val transportService = WifiDirectTransportService()
     private val wifiDirectManager = WifiDirectManager(application)
+    private val apkTransferService = ApkTransferService(application)
 
     private val peerTable = ConcurrentHashMap<String, ConnectedPeerProfile>()
     private val seenPacketIds = LinkedHashSet<String>()
@@ -63,6 +105,12 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
     private var serverJob: Job? = null
     private var helloJob: Job? = null
     private var keepaliveJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var updateRequestTimeoutJob: Job? = null
+    @Volatile
+    private var pendingUpdateRequest: PendingUpdateRequest? = null
+    @Volatile
+    private var dismissedUpdateVersionCode: Long = 0L
 
     @Volatile
     private var isAppInForeground: Boolean = false
@@ -75,6 +123,9 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
 
     private val _connectedPeers = MutableStateFlow<List<ConnectedPeerProfile>>(emptyList())
     val connectedPeers: StateFlow<List<ConnectedPeerProfile>> = _connectedPeers.asStateFlow()
+
+    private val _peerUpdateState = MutableStateFlow<PeerUpdateUiState>(PeerUpdateUiState.None)
+    val peerUpdateState: StateFlow<PeerUpdateUiState> = _peerUpdateState.asStateFlow()
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
@@ -170,6 +221,8 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                         peerTable.clear()
                         clearSeenPackets()
                         publishPeers()
+                        apkTransferService.stopServer()
+                        cancelInFlightUpdateOnDisconnect()
                     }
                 }
         }
@@ -209,6 +262,10 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
         keepaliveJob?.cancel()
         serverJob?.cancel()
         serverJob = null
+        updateRequestTimeoutJob?.cancel()
+        updateDownloadJob?.cancel()
+        pendingUpdateRequest = null
+        apkTransferService.stopServer()
         wifiDirectManager.unregisterReceiver()
         transportService.stopServer()
     }
@@ -339,7 +396,10 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
             familyIdHash = famHash,
             timestamp = now,
             signatureBase64 = sigB64,
-            requiresReply = requiresReply
+            requiresReply = requiresReply,
+            appVersionCode = ApkTransferService.getCurrentVersionCode(appContext),
+            appVersionName = ApkTransferService.getCurrentVersionName(appContext),
+            canShareApk = ApkTransferService.isUniversalApk(appContext)
         )
     }
 
@@ -540,9 +600,20 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     isSameFamily = sameFamily,
                     familyIdHash = packet.familyIdHash,
                     missedPings = 0,
-                    lastSeenMs = System.currentTimeMillis()
+                    lastSeenMs = System.currentTimeMillis(),
+                    appVersionCode = packet.appVersionCode,
+                    appVersionName = packet.appVersionName,
+                    canShareApk = packet.canShareApk
                 )
                 publishPeers()
+                evaluatePeerUpdateOffer(
+                    peerId = packet.senderId,
+                    peerName = peerName,
+                    peerIp = remoteIp,
+                    peerVersionCode = packet.appVersionCode,
+                    peerVersionName = packet.appVersionName,
+                    canShareApk = packet.canShareApk
+                )
 
                 if (unlocked != null && remoteIp.isNotBlank() && packet.requiresReply) {
                     sendHelloToIp(remoteIp, requiresReply = false)
@@ -586,7 +657,10 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                         isSameFamily = sameFamily,
                         familyIdHash = summary.familyIdHash,
                         missedPings = 0,
-                        lastSeenMs = System.currentTimeMillis()
+                        lastSeenMs = System.currentTimeMillis(),
+                        appVersionCode = existing?.appVersionCode ?: 0L,
+                        appVersionName = existing?.appVersionName.orEmpty(),
+                        canShareApk = existing?.canShareApk ?: false
                     )
                 }
                 // Remove peers that left the host's group
@@ -1009,6 +1083,271 @@ class NoSignalViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+
+            is P2pPacket.AppUpdateRequest -> {
+                if (isFromRelay || packet.requestId.isBlank() || remoteIp.isBlank()) return
+                if (!packet.targetId.equals(myId, ignoreCase = true)) return
+                if (unlocked == null) return
+                // Only serve update offers to peers already authenticated via signed Hello
+                if (!peerTable.containsKey(packet.senderId)) return
+                if (!markPacketSeen("upreq:${packet.requestId}")) return
+
+                viewModelScope.launch {
+                    val info = apkTransferService.getLocalApkInfo()
+                    val size: Long
+                    val sha: String
+                    val token: String
+                    val port: Int
+                    val err: String
+                    if (info == null || !info.isUniversal || info.sha256Hex.isBlank()) {
+                        size = 0L
+                        sha = ""
+                        token = ""
+                        port = 0
+                        err = "This phone uses a split install and cannot share a standalone APK."
+                    } else {
+                        size = info.sizeBytes
+                        sha = info.sha256Hex
+                        token = apkTransferService.issueTokenAndEnsureServer(viewModelScope)
+                        port = ApkTransferService.PORT
+                        err = ""
+                    }
+                    val verCode = info?.versionCode ?: ApkTransferService.getCurrentVersionCode(appContext)
+                    val verName = info?.versionName ?: ApkTransferService.getCurrentVersionName(appContext)
+                    val sigInput = P2pPacket.appUpdateOfferSignatureInput(
+                        requestId = packet.requestId,
+                        targetId = packet.senderId,
+                        senderId = unlocked.entity.id,
+                        versionCode = verCode,
+                        versionName = verName,
+                        sizeBytes = size,
+                        apkSha256 = sha,
+                        token = token,
+                        port = port,
+                        error = err
+                    )
+                    val sig = IdentityCrypto.toBase64(E2eeCrypto.signBytes(unlocked.privateKey, sigInput))
+                    val offer = P2pPacket.AppUpdateOffer(
+                        requestId = packet.requestId,
+                        targetId = packet.senderId,
+                        senderId = unlocked.entity.id,
+                        senderPublicKeyHex = unlocked.entity.publicKeyHex,
+                        versionCode = verCode,
+                        versionName = verName,
+                        sizeBytes = size,
+                        apkSha256 = sha,
+                        token = token,
+                        port = port,
+                        error = err,
+                        signatureBase64 = sig
+                    )
+                    transportService.sendMessageToPeer(remoteIp, offer.toJsonLine())
+                }
+            }
+
+            is P2pPacket.AppUpdateOffer -> {
+                if (isFromRelay || packet.requestId.isBlank()) return
+                if (!packet.targetId.equals(myId, ignoreCase = true)) return
+                val pending = pendingUpdateRequest ?: return
+                if (packet.requestId != pending.requestId || !packet.senderId.equals(pending.peerId, ignoreCase = true)) return
+                if (!packet.senderPublicKeyHex.equals(pending.peerPublicKeyHex, ignoreCase = true)) return
+                if (repository.isKeyPinnedAndMismatched(packet.senderId, packet.senderPublicKeyHex)) return
+
+                val senderPub = IdentityCrypto.loadPublicKey(packet.senderPublicKeyHex) ?: return
+                val sigBytes = try {
+                    IdentityCrypto.fromBase64(packet.signatureBase64)
+                } catch (_: Exception) {
+                    return
+                }
+                val sigInput = P2pPacket.appUpdateOfferSignatureInput(
+                    requestId = packet.requestId,
+                    targetId = packet.targetId,
+                    senderId = packet.senderId,
+                    versionCode = packet.versionCode,
+                    versionName = packet.versionName,
+                    sizeBytes = packet.sizeBytes,
+                    apkSha256 = packet.apkSha256,
+                    token = packet.token,
+                    port = packet.port,
+                    error = packet.error
+                )
+                if (!E2eeCrypto.verifyBytes(senderPub, sigInput, sigBytes)) return
+
+                pendingUpdateRequest = null
+                updateRequestTimeoutJob?.cancel()
+
+                if (packet.error.isNotBlank()) {
+                    _peerUpdateState.value = PeerUpdateUiState.Failed(packet.error, retryPeer = null)
+                    return
+                }
+
+                val myVersion = ApkTransferService.getCurrentVersionCode(appContext)
+                if (packet.versionCode <= myVersion ||
+                    packet.port != ApkTransferService.PORT ||
+                    !ApkTransferService.isValidSha256Hex(packet.apkSha256) ||
+                    !ApkTransferService.isValidTokenHex(packet.token) ||
+                    packet.sizeBytes !in ApkTransferService.MIN_APK_BYTES..ApkTransferService.MAX_APK_BYTES
+                ) {
+                    _peerUpdateState.value = PeerUpdateUiState.Failed(
+                        "Update offer failed validation.",
+                        retryPeer = pending.available
+                    )
+                    return
+                }
+
+                val displayVersion = packet.versionName.ifBlank { pending.available.versionName }
+                updateDownloadJob?.cancel()
+                updateDownloadJob = viewModelScope.launch {
+                    _peerUpdateState.value = PeerUpdateUiState.Downloading(
+                        peerName = pending.peerName,
+                        versionName = displayVersion,
+                        progress = 0f,
+                        bytesRead = 0L,
+                        totalBytes = packet.sizeBytes
+                    )
+                    val result = apkTransferService.downloadAndVerifyApk(
+                        peerIp = pending.peerIp,
+                        token = packet.token,
+                        expectedSizeBytes = packet.sizeBytes,
+                        expectedSha256Hex = packet.apkSha256,
+                        onProgress = { read, total ->
+                            if (read >= total) {
+                                _peerUpdateState.value = PeerUpdateUiState.Verifying
+                            } else {
+                                _peerUpdateState.value = PeerUpdateUiState.Downloading(
+                                    peerName = pending.peerName,
+                                    versionName = displayVersion,
+                                    progress = (read.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                    bytesRead = read,
+                                    totalBytes = total
+                                )
+                            }
+                        }
+                    )
+                    result.onSuccess { (apkFile, versionPair) ->
+                        _peerUpdateState.value = PeerUpdateUiState.ReadyToInstall(
+                            versionCode = versionPair.first,
+                            versionName = versionPair.second,
+                            apkPath = apkFile.absolutePath
+                        )
+                    }.onFailure { err ->
+                        if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                        _peerUpdateState.value = PeerUpdateUiState.Failed(
+                            message = err.message ?: "Could not verify update.",
+                            retryPeer = pending.available
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evaluatePeerUpdateOffer(
+        peerId: String,
+        peerName: String,
+        peerIp: String,
+        peerVersionCode: Long,
+        peerVersionName: String,
+        canShareApk: Boolean
+    ) {
+        if (!canShareApk || peerIp.isBlank() || peerVersionCode <= 0L) return
+        val myVersion = ApkTransferService.getCurrentVersionCode(appContext)
+        if (peerVersionCode <= myVersion || peerVersionCode == dismissedUpdateVersionCode) return
+
+        val current = _peerUpdateState.value
+        val shouldReplace = when (current) {
+            PeerUpdateUiState.None -> true
+            is PeerUpdateUiState.Available -> peerVersionCode > current.versionCode
+            is PeerUpdateUiState.ReadyToInstall -> peerVersionCode > current.versionCode
+            else -> false
+        }
+        if (shouldReplace) {
+            _peerUpdateState.value = PeerUpdateUiState.Available(
+                peerId = peerId,
+                peerName = peerName,
+                versionCode = peerVersionCode,
+                versionName = peerVersionName.ifBlank { peerVersionCode.toString() }
+            )
+        }
+    }
+
+    fun requestPeerUpdate(available: PeerUpdateUiState.Available) {
+        val peer = peerTable[available.peerId]
+        if (peer == null || !peer.isDirectLink || peer.ipAddress.isBlank()) {
+            _peerUpdateState.value = PeerUpdateUiState.Failed(
+                "${available.peerName} is no longer connected directly. Reconnect on Radar and try again.",
+                retryPeer = null
+            )
+            return
+        }
+        viewModelScope.launch {
+            val myId = repository.getIdentitySync()?.id.orEmpty()
+            if (myId.isBlank()) return@launch
+            val reqId = UUID.randomUUID().toString()
+            pendingUpdateRequest = PendingUpdateRequest(
+                requestId = reqId,
+                peerId = peer.identityId,
+                peerName = peer.displayName,
+                peerPublicKeyHex = peer.publicKeyHex,
+                peerIp = peer.ipAddress,
+                available = available
+            )
+            _peerUpdateState.value = PeerUpdateUiState.Requesting(peer.displayName, available.versionName)
+
+            val req = P2pPacket.AppUpdateRequest(
+                requestId = reqId,
+                targetId = peer.identityId,
+                senderId = myId
+            )
+            val sent = transportService.sendMessageToPeer(peer.ipAddress, req.toJsonLine())
+            if (!sent) {
+                pendingUpdateRequest = null
+                _peerUpdateState.value = PeerUpdateUiState.Failed(
+                    "Could not reach ${peer.displayName}. Stay close on Radar and try again.",
+                    retryPeer = available
+                )
+                return@launch
+            }
+
+            updateRequestTimeoutJob?.cancel()
+            updateRequestTimeoutJob = viewModelScope.launch {
+                delay(15_000L)
+                if (pendingUpdateRequest?.requestId == reqId) {
+                    pendingUpdateRequest = null
+                    _peerUpdateState.value = PeerUpdateUiState.Failed(
+                        "${peer.displayName}'s phone did not respond in time. Try again while both phones are active.",
+                        retryPeer = available
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelPeerUpdate() {
+        updateRequestTimeoutJob?.cancel()
+        updateDownloadJob?.cancel()
+        val prev = pendingUpdateRequest?.available
+        pendingUpdateRequest = null
+        _peerUpdateState.value = prev ?: PeerUpdateUiState.None
+    }
+
+    fun dismissPeerUpdate() {
+        val current = _peerUpdateState.value
+        if (current is PeerUpdateUiState.Available) {
+            dismissedUpdateVersionCode = current.versionCode
+        }
+        if (current is PeerUpdateUiState.ReadyToInstall) {
+            dismissedUpdateVersionCode = current.versionCode
+        }
+        _peerUpdateState.value = PeerUpdateUiState.None
+    }
+
+    private fun cancelInFlightUpdateOnDisconnect() {
+        updateRequestTimeoutJob?.cancel()
+        updateDownloadJob?.cancel()
+        pendingUpdateRequest = null
+        if (_peerUpdateState.value !is PeerUpdateUiState.ReadyToInstall) {
+            _peerUpdateState.value = PeerUpdateUiState.None
         }
     }
 

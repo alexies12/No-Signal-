@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.transport.P2pConnectionState
 import com.example.ui.viewmodel.ConnectedPeerProfile
+import com.example.ui.viewmodel.PeerUpdateUiState
 import com.example.util.openAppSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,7 +54,12 @@ fun RadarScreen(
     onStopScan: () -> Unit,
     onConnectPeer: (WifiP2pDevice) -> Unit,
     onDisconnect: () -> Unit,
-    onInvitePeer: (ConnectedPeerProfile) -> Unit
+    onInvitePeer: (ConnectedPeerProfile) -> Unit,
+    peerUpdateState: PeerUpdateUiState,
+    onStartPeerUpdate: (PeerUpdateUiState.Available) -> Unit,
+    onCancelPeerUpdate: () -> Unit,
+    onDismissPeerUpdate: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
     var peerForSafetyDialog by remember { mutableStateOf<ConnectedPeerProfile?>(null) }
@@ -140,6 +146,18 @@ fun RadarScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+
+            if (peerUpdateState !is PeerUpdateUiState.None) {
+                item(key = "peer_update_banner") {
+                    PeerUpdateBannerCard(
+                        state = peerUpdateState,
+                        onStartDownload = onStartPeerUpdate,
+                        onCancel = onCancelPeerUpdate,
+                        onDismiss = onDismissPeerUpdate,
+                        onShowMessage = onShowMessage
                     )
                 }
             }

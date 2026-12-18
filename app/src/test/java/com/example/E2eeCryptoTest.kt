@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.crypto.E2eeCrypto
 import com.example.data.crypto.IdentityCrypto
+import com.example.data.transport.ApkTransferService
 import com.example.data.transport.P2pPacket
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -169,5 +170,62 @@ class E2eeCryptoTest {
             threw = true
         }
         assertTrue(threw)
+    }
+
+    @Test
+    fun appUpdateOfferSignatureAndTamperRejection() {
+        val host = IdentityCrypto.generateNewIdentity()
+        val eve = IdentityCrypto.generateNewIdentity()
+        val hostPriv = IdentityCrypto.loadPrivateKey(host.privateKeyPkcs8Base64)!!
+        val hostPub = IdentityCrypto.loadPublicKey(host.publicKeyHex)!!
+        val evePub = IdentityCrypto.loadPublicKey(eve.publicKeyHex)!!
+
+        val sha = "a".repeat(64)
+        val token = "b".repeat(48)
+        val input = P2pPacket.appUpdateOfferSignatureInput(
+            requestId = "req-1",
+            targetId = "NS-CLIENT",
+            senderId = host.identityId,
+            versionCode = 3L,
+            versionName = "2.1",
+            sizeBytes = 24_000_000L,
+            apkSha256 = sha,
+            token = token,
+            port = ApkTransferService.PORT,
+            error = ""
+        )
+        val sig = E2eeCrypto.signBytes(hostPriv, input)
+        assertTrue(E2eeCrypto.verifyBytes(hostPub, input, sig))
+        assertFalse(E2eeCrypto.verifyBytes(evePub, input, sig))
+
+        val tamperedHash = P2pPacket.appUpdateOfferSignatureInput(
+            requestId = "req-1",
+            targetId = "NS-CLIENT",
+            senderId = host.identityId,
+            versionCode = 3L,
+            versionName = "2.1",
+            sizeBytes = 24_000_000L,
+            apkSha256 = "c".repeat(64),
+            token = token,
+            port = ApkTransferService.PORT,
+            error = ""
+        )
+        assertFalse(E2eeCrypto.verifyBytes(hostPub, tamperedHash, sig))
+    }
+
+    @Test
+    fun apkTransferValidatorsRejectUnsafeInputs() {
+        assertTrue(ApkTransferService.isValidSha256Hex("0123456789abcdef".repeat(4)))
+        assertFalse(ApkTransferService.isValidSha256Hex("0123"))
+        assertFalse(ApkTransferService.isValidSha256Hex("g".repeat(64)))
+
+        assertTrue(ApkTransferService.isValidTokenHex("abcdef0123456789".repeat(3)))
+        assertFalse(ApkTransferService.isValidTokenHex("short"))
+
+        assertTrue(ApkTransferService.isAllowedPeerIp("192.168.49.1"))
+        assertFalse(ApkTransferService.isAllowedPeerIp("127.0.0.1"))
+        assertFalse(ApkTransferService.isAllowedPeerIp("0.0.0.0"))
+        assertFalse(ApkTransferService.isAllowedPeerIp("not-an-ip"))
+        assertFalse(ApkTransferService.isAllowedPeerIp("192.168.49.999"))
     }
 }

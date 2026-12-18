@@ -41,6 +41,7 @@ import com.example.data.room.FamilyGroupEntity
 import com.example.data.room.LocalIdentityEntity
 import com.example.data.transport.P2pConnectionState
 import com.example.ui.viewmodel.ConnectedPeerProfile
+import com.example.ui.viewmodel.PeerUpdateUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,6 +58,11 @@ fun WarmHomeScreen(
     hasNotificationPermission: Boolean,
     connectionState: P2pConnectionState,
     connectedPeers: List<ConnectedPeerProfile>,
+    peerUpdateState: PeerUpdateUiState,
+    onStartPeerUpdate: (PeerUpdateUiState.Available) -> Unit,
+    onCancelPeerUpdate: () -> Unit,
+    onDismissPeerUpdate: () -> Unit,
+    onShowMessage: (String) -> Unit,
     onToggleBackgroundListening: (Boolean) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onTabSelect: (String) -> Unit,
@@ -194,6 +200,16 @@ fun WarmHomeScreen(
                         }
                     }
                 }
+            }
+
+            if (peerUpdateState !is PeerUpdateUiState.None) {
+                PeerUpdateBannerCard(
+                    state = peerUpdateState,
+                    onStartDownload = onStartPeerUpdate,
+                    onCancel = onCancelPeerUpdate,
+                    onDismiss = onDismissPeerUpdate,
+                    onShowMessage = onShowMessage
+                )
             }
 
             if (pendingInviteCount > 0) {
